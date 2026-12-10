@@ -1,0 +1,928 @@
+openapi: 3.0.3
+info:
+  title: Logix Multi IO API
+  version: 1.0.0
+  description: |
+    Local HTTP API served by the device on port 80. Everything the web UI does
+    goes through this API.
+
+    * Base URL: `http://<device-ip>/api/v1` or `http://logix-multiio-xxxx.local/api/v1`.
+    * Requests and responses are JSON (`Content-Type: application/json`), except
+      the firmware upload (`multipart/form-data`) and this spec (YAML).
+    * Errors use a non-2xx status and the body `{"error": "message"}`.
+    * No authentication: keep the device on a trusted network.
+    * CORS is open (`Access-Control-Allow-Origin: *`).
+
+    **Pin ids.** Each expander pin has a fixed `id` of the form
+    `x<address>_<port><bit>`, e.g. `x20_a5` = expander 0x20, GPA5. Ids never
+    change when a pin is renamed or retyped. They are intended as MQTT topic
+    and entity identifiers.
+
+    The firmware version is reported by `GET /status` (`fwVersion`); this
+    document versions the API itself.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: /api/v1
+    description: This device
+  - url: http://{host}/api/v1
+    description: Device on the network
+    variables:
+      host:
+        default: logix-multiio-xxxx.local
+tags:
+  - name: Status
+  - name: System
+  - name: Network
+  - name: I2C
+  - name: Display
+  - name: Expanders
+  - name: MQTT
+    description: |
+      MQTT client settings and status. Topics: `<base>/status` (online/offline, retained),
+      `<base>/<pin id>/state` (ON/OFF, retained) and `<base>/<pin id>/set` for outputs
+      (ON, OFF, TOGGLE). Optional Home Assistant MQTT discovery.
+    description: MCP23017 I/O expanders (I2C 0x20-0x27) and their pins.
+  - name: IO
+    description: Flat view of all active I/O points (for integrations such as MQTT).
+
+paths:
+  /status:
+    get:
+      tags: [Status]
+      summary: Device status summary
+      operationId: getStatus
+      responses:
+        "200":
+          description: Summary of network, system and bus state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Status" }
+
+  /system:
+    get:
+      tags: [System]
+      summary: Chip, memory and firmware information
+      operationId: getSystem
+      responses:
+        "200":
+          description: System information.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SystemInfo" }
+  /system/restart:
+    post:
+      tags: [System]
+      summary: Restart the device
+      operationId: restart
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+  /system/factory-reset:
+    post:
+      tags: [System]
+      summary: Erase all settings and restart
+      description: Erases WiFi credentials, I2C and display settings, remembered expanders, pin types and names.
+      operationId: factoryReset
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+  /system/firmware:
+    post:
+      tags: [System]
+      summary: Upload new firmware (OTA)
+      description: Upload `firmware.bin` (from `.pio/build/wt32-eth01/`). The device restarts after a successful update.
+      operationId: uploadFirmware
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [firmware]
+              properties:
+                firmware:
+                  type: string
+                  format: binary
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "500": { $ref: "#/components/responses/Error" }
+
+  /network:
+    get:
+      tags: [Network]
+      summary: Ethernet, WiFi and access point status
+      operationId: getNetwork
+      responses:
+        "200":
+          description: Network status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Network" }
+  /network/ethernet/diagnostics:
+    get:
+      tags: [Network]
+      summary: Ethernet PHY diagnostics
+      description: |
+        Checks the LAN8720 step by step: oscillator enable (GPIO16), 50 MHz clock on GPIO0,
+        the PHY answering on MDIO, and its control/status/auto-negotiation registers.
+        `verdict` summarises the first problem found. Also logged to the serial console.
+      operationId: getEthernetDiagnostics
+      responses:
+        "200":
+          description: Diagnostic result (register values as hex strings).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  verdict: { type: string, example: "PHY OK, no link from the cable / switch side" }
+                  driverStarted: { type: boolean }
+                  powerPinOut: { type: boolean }
+                  clockRunning: { type: boolean }
+                  mdioOk: { type: boolean }
+                  phyFound: { type: boolean }
+                  linkUp: { type: boolean }
+                  autonegComplete: { type: boolean }
+                  energyDetected: { type: boolean }
+                  bmcr: { type: string }
+                  bmsr: { type: string }
+                  anar: { type: string }
+                  anlpar: { type: string }
+                  strapMode: { type: integer }
+                  strapPhyAddr: { type: integer }
+                additionalProperties: true
+  /network/ethernet/link-test:
+    post:
+      tags: [Network]
+      summary: Try to get an Ethernet link in different modes
+      description: |
+        Restarts auto-negotiation, then forces 100M full, 100M half and 10M half duplex
+        (3.5 s each, stops at the first link) and returns to auto-negotiation. Blocks ~15 s.
+      operationId: ethernetLinkTest
+      responses:
+        "200":
+          description: Result per mode plus a final diagnostics snapshot.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  results:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        mode: { type: string }
+                        written: { type: boolean }
+                        link: { type: boolean }
+                        bmsr: { type: string }
+                        anlpar: { type: string }
+                        ms: { type: integer }
+                  diagnostics: { type: object, additionalProperties: true }
+  /network/wifi/scan:
+    get:
+      tags: [Network]
+      summary: Scan for WiFi networks
+      description: Blocking scan, takes 2-4 seconds. Duplicate SSIDs are merged (strongest kept).
+      operationId: scanWifi
+      responses:
+        "200":
+          description: Networks, strongest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/WifiNetwork" }
+  /network/wifi:
+    put:
+      tags: [Network]
+      summary: Save WiFi credentials and restart
+      operationId: setWifi
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ssid]
+              properties:
+                ssid: { type: string, minLength: 1, maxLength: 32 }
+                password:
+                  type: string
+                  description: 8-63 characters, or empty for an open network.
+                  maxLength: 63
+            example: { ssid: MyNetwork, password: secret123 }
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "400": { $ref: "#/components/responses/Error" }
+    delete:
+      tags: [Network]
+      summary: Forget WiFi credentials and restart
+      operationId: forgetWifi
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+
+  /i2c:
+    get:
+      tags: [I2C]
+      summary: Result of the last I2C bus scan
+      operationId: getI2c
+      responses:
+        "200":
+          description: Bus settings and detected devices.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/I2cScan" }
+  /i2c/scan:
+    post:
+      tags: [I2C]
+      summary: Rescan the I2C bus
+      description: Restarts the bus and scans 0x08-0x77. Newly found MCP23017s are remembered; OLEDs are re-initialised.
+      operationId: scanI2c
+      responses:
+        "200":
+          description: Scan result.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/I2cScan" }
+  /i2c/config:
+    get:
+      tags: [I2C]
+      summary: I2C pins and speed
+      operationId: getI2cConfig
+      responses:
+        "200":
+          description: Current settings and the pins allowed for I2C.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sda: { type: integer, example: 14 }
+                  scl: { type: integer, example: 15 }
+                  frequency: { type: integer, example: 100000 }
+                  pins:
+                    type: array
+                    items: { type: integer }
+                    example: [2, 4, 5, 14, 15, 17, 32, 33]
+    put:
+      tags: [I2C]
+      summary: Change I2C pins / speed, then rescan
+      operationId: setI2cConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sda, scl]
+              properties:
+                sda: { type: integer, enum: [2, 4, 5, 14, 15, 17, 32, 33] }
+                scl: { type: integer, enum: [2, 4, 5, 14, 15, 17, 32, 33] }
+                frequency: { type: integer, enum: [50000, 100000, 400000], default: 100000 }
+            example: { sda: 14, scl: 15, frequency: 100000 }
+      responses:
+        "200":
+          description: Saved; scan result on the new pins.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/I2cScan" }
+        "400":
+          description: Invalid pins, same pin twice, or a pin used by the SPI display.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+  /display:
+    get:
+      tags: [Display]
+      summary: Status display settings and state
+      operationId: getDisplay
+      responses:
+        "200":
+          description: Display settings, supported types and state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Display" }
+    put:
+      tags: [Display]
+      summary: Change display settings
+      description: Partial update - only the fields given are changed. The display is re-initialised.
+      operationId: setDisplay
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DisplaySettings" }
+            example: { enabled: true, type: 7, rotation: 1, cs: 5, dc: 4, rst: 2, mosi: 17, sclk: 33 }
+      responses:
+        "200":
+          description: Saved.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Display" }
+        "400": { $ref: "#/components/responses/Error" }
+
+  /expanders:
+    get:
+      tags: [Expanders]
+      summary: All remembered expanders and the pin types
+      operationId: listExpanders
+      responses:
+        "200":
+          description: Pin type list and every expander ever detected (present or not).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  pinTypes:
+                    type: array
+                    items: { $ref: "#/components/schemas/PinTypeInfo" }
+                  expanders:
+                    type: array
+                    items: { $ref: "#/components/schemas/Expander" }
+  /expanders/config:
+    get:
+      tags: [Expanders]
+      summary: Back up the expander config
+      description: |
+        Pin types and friendly names of every remembered expander, as a file to keep
+        and later send back to `PUT /expanders/config`. Output states are not included.
+      operationId: exportExpanderConfig
+      responses:
+        "200":
+          description: Backup document (also sent with a Content-Disposition attachment filename).
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExpanderConfig" }
+    put:
+      tags: [Expanders]
+      summary: Restore the expander config
+      description: |
+        Restores a backup made with `GET /expanders/config`. The whole file is validated
+        first and nothing changes if any entry is invalid. Expanders in the file are
+        remembered (created if new) and their listed pins overwritten; pins and expanders
+        not in the file are left unchanged. Connected expanders are reconfigured at once.
+      operationId: importExpanderConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExpanderConfig" }
+      responses:
+        "200":
+          description: Restored.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string, example: "Restored 2 expander(s), 32 pin(s)" }
+                  expanders: { type: integer, example: 2 }
+                  pins: { type: integer, example: 32 }
+        "400": { $ref: "#/components/responses/Error" }
+        "502":
+          description: Restored and saved, but writing to a connected expander failed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /expanders/{address}:
+    parameters:
+      - $ref: "#/components/parameters/Address"
+    get:
+      tags: [Expanders]
+      summary: One expander with all 16 pins
+      operationId: getExpander
+      responses:
+        "200":
+          description: The expander.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Expander" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Expanders]
+      summary: Change several pins at once
+      description: |
+        Each entry changes one pin; fields left out are not changed. All entries are
+        checked first, so either every change is applied or none. Type changes are
+        written to the chip straight away when the expander is present.
+      operationId: updateExpander
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pins]
+              properties:
+                pins:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  items:
+                    allOf:
+                      - type: object
+                        required: [pin]
+                        properties:
+                          pin: { type: integer, minimum: 0, maximum: 15 }
+                      - $ref: "#/components/schemas/PinUpdate"
+            example:
+              pins:
+                - { pin: 0, type: door, name: GarageD }
+                - { pin: 2, type: window, name: SlidingD }
+                - { pin: 8, type: relay, name: Sprinkler }
+      responses:
+        "200":
+          description: Updated expander.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Expander" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409":
+          description: Output state given for a pin that is not an output, or the expander is not present.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "502":
+          description: Saved, but the I2C write to the expander failed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+    delete:
+      tags: [Expanders]
+      summary: Forget an expander that is not connected
+      description: Removes the expander and its pin settings. Refused (409) while it is still on the bus.
+      operationId: forgetExpander
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+  /expanders/{address}/pins/{pin}:
+    parameters:
+      - $ref: "#/components/parameters/Address"
+      - name: pin
+        in: path
+        required: true
+        description: Pin number, 0-7 = GPA0-7, 8-15 = GPB0-7.
+        schema: { type: integer, minimum: 0, maximum: 15 }
+    get:
+      tags: [Expanders]
+      summary: One pin
+      operationId: getPin
+      responses:
+        "200":
+          description: The pin.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IoPoint" }
+        "404": { $ref: "#/components/responses/Error" }
+    patch:
+      tags: [Expanders]
+      summary: Change a pin (type, name) or switch an output
+      operationId: updatePin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PinUpdate" }
+            examples:
+              rename: { value: { name: FrontD } }
+              retype: { value: { type: relay } }
+              switchOn: { value: { state: true } }
+      responses:
+        "200":
+          description: Updated pin.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/IoPoint" }
+        "400": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "409": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+
+  /mqtt:
+    get:
+      tags: [MQTT]
+      summary: MQTT settings and connection status
+      operationId: getMqtt
+      responses:
+        "200":
+          description: Settings (the password is never returned) and live status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mqtt" }
+    put:
+      tags: [MQTT]
+      summary: Change MQTT settings
+      description: |
+        Partial update - fields left out keep their value. Send `password: ""` to remove the
+        saved password. Saving disconnects and reconnects with the new settings at once.
+      operationId: setMqtt
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MqttSettings" }
+      responses:
+        "200":
+          description: Saved. Returns the new settings and status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Mqtt" }
+        "400": { $ref: "#/components/responses/Error" }
+  /mqtt/republish:
+    post:
+      tags: [MQTT]
+      summary: Re-send Home Assistant discovery and all pin states
+      operationId: republishMqtt
+      responses:
+        "200": { $ref: "#/components/responses/Message" }
+        "409":
+          description: Not connected to the broker.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+  /io:
+    get:
+      tags: [IO]
+      summary: All active I/O points
+      description: Every expander pin whose type is not `inactive`, across all expanders, with its current state.
+      operationId: listIo
+      responses:
+        "200":
+          description: Active I/O points.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/IoPoint" }
+
+  /openapi.yaml:
+    get:
+      tags: [System]
+      summary: This API description
+      operationId: getOpenApi
+      responses:
+        "200":
+          description: OpenAPI document.
+          content:
+            application/yaml:
+              schema: { type: string }
+
+components:
+  parameters:
+    Address:
+      name: address
+      in: path
+      required: true
+      description: Expander I2C address, `0x20`-`0x27` (hex with `0x`) or `32`-`39` (decimal).
+      schema: { type: string, example: "0x20" }
+
+  responses:
+    Message:
+      description: Done.
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              message: { type: string }
+    Error:
+      description: Request failed.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string, example: Unknown expander }
+
+    PinType:
+      type: string
+      description: |
+        `output` and `relay` are outputs. `binary`, `door`, `window` and `switch`
+        are inputs with the internal pull-up enabled (they differ only in meaning).
+        `ibinary` is an input that reads inverted. `inactive` pins are unused.
+      enum: [ibinary, binary, output, door, window, switch, relay, inactive]
+
+    PinTypeInfo:
+      type: object
+      properties:
+        key: { $ref: "#/components/schemas/PinType" }
+        name: { type: string, example: iBinary }
+        direction: { type: string, enum: [input, output, unused] }
+
+    PinUpdate:
+      type: object
+      description: Fields left out are not changed.
+      properties:
+        type: { $ref: "#/components/schemas/PinType" }
+        name:
+          type: string
+          maxLength: 32
+          description: Friendly name. Empty string = back to the default name.
+        state:
+          type: boolean
+          description: Output pins only - switch on (true) or off (false). Not saved across restarts.
+
+    Pin:
+      type: object
+      properties:
+        pin: { type: integer, minimum: 0, maximum: 15, example: 5 }
+        port: { type: string, enum: [A, B] }
+        bit: { type: integer, minimum: 0, maximum: 7, example: 5 }
+        id:
+          type: string
+          description: Stable identifier, `x<address>_<port><bit>`.
+          example: x20_a5
+        name:
+          type: string
+          description: Friendly name (the default name when none is set).
+          example: SinkW
+        defaultName:
+          type: boolean
+          description: True when `name` is the generated default (`<MAC suffix>0<address>-<port><bit>`).
+        type: { $ref: "#/components/schemas/PinType" }
+        direction: { type: string, enum: [input, output, unused] }
+        state:
+          type: boolean
+          nullable: true
+          description: Input level (after inversion for `ibinary`) or output state; null when inactive or the expander is not present.
+
+    IoPoint:
+      allOf:
+        - type: object
+          properties:
+            address: { type: integer, example: 32 }
+            hex: { type: string, example: "0x20" }
+            present: { type: boolean }
+        - $ref: "#/components/schemas/Pin"
+
+    ExpanderConfig:
+      type: object
+      required: [format, version, expanders]
+      properties:
+        format: { type: string, enum: [logix-multi-io/expanders] }
+        version: { type: integer, enum: [1] }
+        firmware: { type: string, example: 0.6.0, description: Informational - ignored on restore. }
+        device: { type: string, example: logix-multiio-7b00, description: Informational - ignored on restore. }
+        expanders:
+          type: array
+          maxItems: 8
+          items:
+            type: object
+            required: [address, pins]
+            properties:
+              address: { type: string, example: "0x20", description: "0x20-0x27 (a decimal number 32-39 is also accepted)" }
+              pins:
+                type: array
+                maxItems: 16
+                items:
+                  type: object
+                  required: [pin]
+                  properties:
+                    pin: { type: integer, minimum: 0, maximum: 15 }
+                    id: { type: string, example: x20_a0, description: Informational - ignored on restore. }
+                    type: { $ref: "#/components/schemas/PinType" }
+                    name: { type: string, maxLength: 32, example: Front door }
+                    defaultName:
+                      type: boolean
+                      description: true = the pin uses its default name (name is then ignored on restore).
+
+    MqttSettings:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        host: { type: string, maxLength: 64, example: 192.168.1.10, description: Broker host name or IP. Required to enable. }
+        port: { type: integer, minimum: 1, maximum: 65535, example: 1883 }
+        user: { type: string, maxLength: 64, description: Empty = connect without credentials. }
+        password: { type: string, maxLength: 64, writeOnly: true, description: "Write only. Empty string removes it." }
+        clientId: { type: string, maxLength: 64, description: Empty = the device host name. }
+        baseTopic: { type: string, maxLength: 64, example: logix/garage, description: "Empty = logix/<hostname>. No +, # or spaces." }
+        discovery: { type: boolean, description: Publish Home Assistant MQTT discovery configs. }
+        discoveryPrefix: { type: string, maxLength: 64, example: homeassistant }
+
+    Mqtt:
+      allOf:
+        - $ref: "#/components/schemas/MqttSettings"
+        - type: object
+          properties:
+            hasPassword: { type: boolean }
+            effectiveClientId: { type: string, example: logix-multiio-7b00 }
+            effectiveBaseTopic: { type: string, example: logix/logix-multiio-7b00 }
+            status:
+              type: object
+              properties:
+                state: { type: string, enum: [disabled, not_configured, no_network, connecting, connected, error] }
+                connected: { type: boolean }
+                connectedSeconds: { type: integer }
+                lastError: { type: string, example: "Broker refused: bad user name or password" }
+                published: { type: integer, description: Messages sent since boot. }
+                received: { type: integer, description: Messages received since boot. }
+                connects: { type: integer, description: Successful connections since boot. }
+                retryInSeconds: { type: integer, description: Only while disconnected after an error. }
+
+    Expander:
+      type: object
+      properties:
+        address: { type: integer, minimum: 32, maximum: 39, example: 32 }
+        hex: { type: string, example: "0x20" }
+        present: { type: boolean, description: Answered the last I2C scan. }
+        configured: { type: boolean, description: Pin directions were written to the chip. }
+        pins:
+          type: array
+          minItems: 16
+          maxItems: 16
+          items: { $ref: "#/components/schemas/Pin" }
+
+    Status:
+      type: object
+      properties:
+        fwName: { type: string, example: Logix Multi IO }
+        fwVersion: { type: string, example: 0.5.0 }
+        gitRev: { type: string, example: v0.5.0 }
+        hostname: { type: string, example: logix-multiio-7b00 }
+        interface: { type: string, enum: [Ethernet, WiFi, Access Point, None] }
+        ip: { type: string, example: 192.168.1.147 }
+        state: { $ref: "#/components/schemas/NetState" }
+        apActive: { type: boolean }
+        apSsid: { type: string, example: Logix-MultiIO-7B00 }
+        chipModel: { type: string, example: ESP32-D0WD }
+        uptime: { type: string, example: 0d 01:02:03 }
+        uptimeSeconds: { type: integer }
+        heapFree: { type: integer }
+        heapSize: { type: integer }
+        i2cCount: { type: integer }
+        mcp23017: { type: integer }
+        oled: { type: integer }
+        display: { type: boolean, description: A status display is running. }
+
+    NetState:
+      type: string
+      enum: [eth_wait_link, eth_wait_ip, eth_up, wifi_connecting, wifi_up, ap_mode]
+
+    SystemInfo:
+      type: object
+      properties:
+        fwName: { type: string }
+        fwVersion: { type: string }
+        gitRev: { type: string }
+        buildDate: { type: string }
+        chipModel: { type: string }
+        chipRevision: { type: integer }
+        cores: { type: integer }
+        cpuMHz: { type: integer }
+        features: { type: string }
+        chipId: { type: string }
+        macWifiSta: { type: string }
+        macWifiAp: { type: string }
+        macEth: { type: string }
+        macBt: { type: string }
+        flashSize: { type: integer }
+        flashSpeed: { type: integer }
+        flashMode: { type: string }
+        psramSize: { type: integer }
+        psramFree: { type: integer }
+        heapSize: { type: integer }
+        heapFree: { type: integer }
+        heapMin: { type: integer }
+        heapMaxAlloc: { type: integer }
+        sketchSize: { type: integer }
+        sketchFree: { type: integer }
+        sketchMd5: { type: string }
+        sdkVersion: { type: string }
+        idfVersion: { type: string }
+        arduinoVersion: { type: string }
+        tempC: { type: number, nullable: true }
+        resetReason: { type: string }
+        uptimeSec: { type: integer }
+        uptime: { type: string }
+
+    Network:
+      type: object
+      properties:
+        state: { $ref: "#/components/schemas/NetState" }
+        interface: { type: string, enum: [Ethernet, WiFi, Access Point, None] }
+        ip: { type: string }
+        hostname: { type: string }
+        eth:
+          type: object
+          properties:
+            link: { type: boolean }
+            hasIp: { type: boolean }
+            mac: { type: string }
+            ip: { type: string }
+            mask: { type: string }
+            gateway: { type: string }
+            dns: { type: string }
+            speed: { type: integer, description: Mbit/s }
+            fullDuplex: { type: boolean }
+        wifi:
+          type: object
+          properties:
+            connected: { type: boolean }
+            savedSsid: { type: string }
+            hasCredentials: { type: boolean }
+            mac: { type: string }
+            ssid: { type: string }
+            ip: { type: string }
+            mask: { type: string }
+            gateway: { type: string }
+            dns: { type: string }
+            rssi: { type: integer }
+            channel: { type: integer }
+        ap:
+          type: object
+          properties:
+            active: { type: boolean }
+            ssid: { type: string }
+            secured: { type: boolean }
+            ip: { type: string }
+            clients: { type: integer }
+
+    WifiNetwork:
+      type: object
+      properties:
+        ssid: { type: string }
+        rssi: { type: integer, example: -61 }
+        channel: { type: integer }
+        secure: { type: boolean }
+
+    I2cScan:
+      type: object
+      properties:
+        sda: { type: integer }
+        scl: { type: integer }
+        frequency: { type: integer }
+        sdaHigh: { type: boolean }
+        sclHigh: { type: boolean }
+        busError:
+          type: string
+          description: Empty when the bus is fine; otherwise why devices cannot be reached (e.g. a line held low).
+        scanMs: { type: integer }
+        ageMs: { type: integer, description: Time since the last scan. }
+        count: { type: integer }
+        mcp23017: { type: integer }
+        oled: { type: integer }
+        devices:
+          type: array
+          items:
+            type: object
+            properties:
+              addr: { type: integer, example: 60 }
+              hex: { type: string, example: "0x3C" }
+              kind: { type: string, enum: [mcp23017, oled, other] }
+              name: { type: string, example: OLED display }
+              desc: { type: string }
+
+    DisplaySettings:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        type:
+          type: integer
+          description: Index into `types` from `GET /display`.
+          minimum: 0
+        rotation:
+          type: integer
+          enum: [0, 1, 2, 3]
+          description: 0/90/180/270 degrees (OLEDs use 0 or 2).
+        invert: { type: boolean, description: Invert TFT colours. }
+        cs: { type: integer, description: SPI chip select. }
+        dc: { type: integer, description: SPI data/command. }
+        rst: { type: integer, description: "SPI reset, -1 = not connected." }
+        mosi: { type: integer }
+        sclk: { type: integer }
+
+    Display:
+      allOf:
+        - $ref: "#/components/schemas/DisplaySettings"
+        - type: object
+          properties:
+            active: { type: boolean }
+            activeName: { type: string }
+            addr: { type: string, description: "OLED I2C address, empty for SPI displays." }
+            oledDetected: { type: boolean }
+            inactiveReason: { type: string, description: Why the display is not running (empty when it is). }
+            i2cSda: { type: integer }
+            i2cScl: { type: integer }
+            pins:
+              type: array
+              description: Pins allowed for an SPI display.
+              items: { type: integer }
+            types:
+              type: array
+              items:
+                type: object
+                properties:
+                  id: { type: integer }
+                  name: { type: string, example: ST7789 1.3"/1.54" 240x240 (SPI) }
+                  spi: { type: boolean }
+                  w: { type: integer }
+                  h: { type: integer }

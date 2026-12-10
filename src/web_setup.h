@@ -43,16 +43,16 @@ var $=function(i){return document.getElementById(i)};
 function esc(s){return String(s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
 $('scan').onclick=function(){
   var b=this;b.disabled=true;b.textContent='Scanning...';
-  fetch('/api/wifi/scan').then(function(r){return r.json()}).then(function(l){
+  fetch('/api/v1/network/wifi/scan').then(function(r){return r.json()}).then(function(l){
     $('list').innerHTML=l.length?l.map(function(n){return '<div data-s="'+esc(n.ssid)+'"><span>'+(n.secure?'&#128274; ':'')+esc(n.ssid)+'</span><span>'+n.rssi+' dBm</span></div>'}).join(''):'<p>No networks found</p>';
     Array.prototype.forEach.call($('list').querySelectorAll('div'),function(d){d.onclick=function(){$('ssid').value=d.getAttribute('data-s');$('pass').focus()}});
   }).catch(function(){$('list').innerHTML='<p>Scan failed</p>'}).then(function(){b.disabled=false;b.textContent='Scan for networks'});
 };
 $('f').onsubmit=function(e){
   e.preventDefault();
-  var body='ssid='+encodeURIComponent($('ssid').value)+'&pass='+encodeURIComponent($('pass').value);
-  fetch('/api/wifi',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})
-    .then(function(r){return r.json()}).then(function(j){
+  var body=JSON.stringify({ssid:$('ssid').value,password:$('pass').value});
+  fetch('/api/v1/network/wifi',{method:'PUT',headers:{'Content-Type':'application/json'},body:body})
+    .then(function(r){return r.json().then(function(j){j.ok=r.ok;return j})}).then(function(j){
       $('msg').style.color=j.ok?'#3fb950':'#f85149';
       $('msg').textContent=j.ok?'Saved. The device is restarting and will join "'+$('ssid').value+'". Reconnect your phone/PC to that network and browse to the device.':j.error;
     }).catch(function(){$('msg').textContent='Request failed'});

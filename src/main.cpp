@@ -12,6 +12,8 @@
 #include "i2c_bus.h"
 #include "web.h"
 #include "display.h"
+#include "expanders.h"
+#include "mqtt.h"
 
 void setup() {
   Serial.begin(115200);
@@ -22,8 +24,14 @@ void setup() {
 
   settingsLoad();
   I2CBus::begin();
+  Expanders::begin();
   Display::begin();   // "BOOTING..." splash
+  // Last input change replaces the IP line on the display for 10 s.
+  Expanders::onChange([](uint8_t, uint8_t, const String& name, bool state, bool output) {
+    if (!output) Display::inputEvent(name + (state ? " ON" : " OFF"));
+  });
   Net::begin();
+  Mqtt::begin();
   Web::begin();
 }
 
@@ -31,5 +39,7 @@ void loop() {
   Net::loop();
   Web::loop();
   Display::loop();
+  Expanders::loop();
+  Mqtt::loop();
   delay(2);
 }

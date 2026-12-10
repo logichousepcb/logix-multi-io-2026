@@ -7,6 +7,8 @@
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <esp_mac.h>
+#include <esp_eth.h>
+#include <soc/gpio_reg.h>
 #include <vector>
 
 namespace {
@@ -75,6 +77,123 @@ void onNetEvent(arduino_event_id_t event, arduino_event_info_t) {
 }
 
 bool hasCreds() { return settings.wifiSsid.length() > 0; }
+
+// ---- Ethernet diagnostics -----------------------------------------------------
+bool g_ethStarted = false;
+
+bool readPhy(uint32_t reg, uint32_t& v) {
+  v = 0xFFFF;
+  esp_eth_phy_reg_rw_data_t d = {reg, &v};
+  return g_ethStarted && esp_eth_ioctl(ETH.handle(), ETH_CMD_READ_PHY_REG, &d) == ESP_OK;
+}
+
+String hex4(uint32_t v) {
+  char b[8];
+  snprintf(b, sizeof(b), "0x%04X", (unsigned)(v & 0xFFFF));
+  return b;
+}
+
+// Sample GPIO0 n times; returns the number of 0/1 changes (a running 50 MHz clock
+// gives hundreds, a dead oscillator 0). ones = samples that read high.
+uint32_t sampleClock(uint32_t n, uint32_t& ones) {
+  uint32_t toggles = 0, last = REG_READ(GPIO_IN_REG) & 1;
+  ones = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t b = REG_READ(GPIO_IN_REG) & 1;
+    ones += b;
+    toggles += b != last;
+    last = b;
+  }
+  return toggles;
+}
+
+// Checks, in order, what the LAN8720 needs: oscillator enable (GPIO16), 50 MHz
+// clock on GPIO0, the PHY answering on MDIO, and its link status registers.
+String ethDiagnose(bool log) {
+  // 1. Oscillator enable pin (driven by the ETH driver as PHY "power/reset").
+  uint32_t outReg = REG_READ(GPIO_OUT_REG), inReg = REG_READ(GPIO_IN_REG);
+  bool pwrOut = outReg >> LOGIX_ETH_POWER & 1;
+  bool pwrIn = inReg >> LOGIX_ETH_POWER & 1;
+
+  // 2. 50 MHz reference clock on GPIO0: sample the pad, a running clock gives a mix of 0/1.
+  //    Informational only: once the EMAC owns GPIO0 a running clock can still read as a
+  //    constant level, so this is not used for the verdict.
+  const uint32_t N = 2000;
+  uint32_t ones = 0, toggles = sampleClock(N, ones);
+  bool clockOk = toggles > 20;
+
+  // 3. PHY registers at the configured address.
+  uint32_t bmcr, bmsr, id1, id2, scsr, mcsr;
+  bool mdioOk = readPhy(0x00, bmcr) & readPhy(0x01, bmsr) & readPhy(0x02, id1) & readPhy(0x03, id2);
+  readPhy(0x1F, scsr);   // LAN8720 special control/status (speed indication)
+  readPhy(0x11, mcsr);   // mode control/status (energy detect, power-down)
+  uint32_t anar, anlpar, aner, smr, secr, scsir, isr;
+  readPhy(0x04, anar);   // auto-negotiation advertisement (what we offer)
+  readPhy(0x05, anlpar); // link partner ability (what the switch offered)
+  readPhy(0x06, aner);   // auto-negotiation expansion
+  readPhy(0x12, smr);    // special modes: MODE[7:5] straps, PHYAD[4:0]
+  readPhy(0x1A, secr);   // symbol error counter
+  readPhy(0x1B, scsir);  // special control/status indication (auto-MDIX)
+  readPhy(0x1D, isr);    // interrupt source flags
+  bool phyFound = mdioOk && id1 == 0x0007 && (id2 & 0xFFF0) == 0xC0F0;
+
+  // 4. If not found, look at every PHY address (strapping may have moved it).
+  String others = "[";
+  if (!phyFound && g_ethStarted) {
+    for (uint32_t a = 0; a < 32; a++) {
+      if (a == LOGIX_ETH_PHY_ADDR) continue;
+      uint32_t addr = a;
+      if (esp_eth_ioctl(ETH.handle(), ETH_CMD_S_PHY_ADDR, &addr) != ESP_OK) break;
+      uint32_t v1, v2;
+      if (readPhy(0x02, v1) && readPhy(0x03, v2) && v1 != 0xFFFF && v1 != 0x0000) {
+        if (others.length() > 1) others += ',';
+        others += JsonObj().num("addr", a).str("id1", hex4(v1)).str("id2", hex4(v2)).end();
+      }
+    }
+    uint32_t addr = LOGIX_ETH_PHY_ADDR;
+    esp_eth_ioctl(ETH.handle(), ETH_CMD_S_PHY_ADDR, &addr);
+  }
+  others += "]";
+
+  bool linkUp = phyFound && (bmsr & 0x0004);
+  String verdict;
+  if (!g_ethStarted) verdict = "Ethernet driver did not start";
+  else if (!pwrOut) verdict = "PHY oscillator enable (GPIO" + String(LOGIX_ETH_POWER) + ") is LOW - oscillator is off";
+  else if (!phyFound && others.length() > 2) verdict = "PHY answers on a different MDIO address than " + String(LOGIX_ETH_PHY_ADDR);
+  else if (!phyFound) verdict = "PHY does not answer on MDIO (PHY power / clock / reset / MDC-MDIO fault)";
+  else if (bmcr & 0x0800) verdict = "PHY is in power-down mode (BMCR bit 11)";
+  else if (bmcr & 0x0400) verdict = "PHY is isolated (BMCR bit 10)";
+  else if (!linkUp) verdict = "PHY OK, no link from the cable / switch side";
+  else verdict = "PHY OK, link up";
+
+  JsonObj o;
+  o.str("verdict", verdict).boolean("driverStarted", g_ethStarted)
+   .num("powerPin", LOGIX_ETH_POWER).boolean("powerPinOut", pwrOut).boolean("powerPinIn", pwrIn)
+   .boolean("clockRunning", clockOk).num("clockSamples", N).num("clockHigh", ones).num("clockToggles", toggles)
+   .num("phyAddr", LOGIX_ETH_PHY_ADDR).boolean("mdioOk", mdioOk).boolean("phyFound", phyFound)
+   .str("bmcr", hex4(bmcr)).str("bmsr", hex4(bmsr)).str("phyId1", hex4(id1)).str("phyId2", hex4(id2))
+   .str("modeCtrlStatus", hex4(mcsr)).str("specialCtrlStatus", hex4(scsr))
+   .boolean("linkUp", linkUp).boolean("autonegComplete", phyFound && (bmsr & 0x0020))
+   .boolean("energyDetected", phyFound && (mcsr & 0x0002)).boolean("driverLink", g_ethLink)
+   .str("anar", hex4(anar)).str("anlpar", hex4(anlpar)).str("aner", hex4(aner)).str("specialModes", hex4(smr))
+   .num("strapMode", smr >> 5 & 7).num("strapPhyAddr", smr & 0x1F).num("symbolErrors", secr & 0xFFFF)
+   .str("specialCtrlInd", hex4(scsir)).str("intSource", hex4(isr))
+   .raw("otherPhys", others);
+  String j = o.end();
+  if (log) {
+    Serial.printf("[ETHDIAG] %s\n", verdict.c_str());
+    Serial.printf("[ETHDIAG] GPIO%d out=%d in=%d | GPIO0 clock toggles %u/%u (high %u) | MDIO %s\n", LOGIX_ETH_POWER,
+                  pwrOut, pwrIn, (unsigned)toggles, (unsigned)N, (unsigned)ones, mdioOk ? "ok" : "FAILED");
+    Serial.printf("[ETHDIAG] PHY@%d BMCR=%s BMSR=%s ID=%s/%s MCSR=%s SCSR=%s others=%s\n", LOGIX_ETH_PHY_ADDR,
+                  hex4(bmcr).c_str(), hex4(bmsr).c_str(), hex4(id1).c_str(), hex4(id2).c_str(), hex4(mcsr).c_str(),
+                  hex4(scsr).c_str(), others.c_str());
+    Serial.printf("[ETHDIAG] ANAR=%s ANLPAR=%s ANER=%s SMR=%s (MODE=%u PHYAD=%u) SYMERR=%u SCSIR=%s ISR=%s\n",
+                  hex4(anar).c_str(), hex4(anlpar).c_str(), hex4(aner).c_str(), hex4(smr).c_str(),
+                  (unsigned)(smr >> 5 & 7), (unsigned)(smr & 0x1F), (unsigned)(secr & 0xFFFF), hex4(scsir).c_str(),
+                  hex4(isr).c_str());
+  }
+  return j;
+}
 
 void startMdns() {
   if (g_mdnsStarted) return;
@@ -167,9 +286,11 @@ void begin() {
   if (!ETH.begin(LOGIX_ETH_PHY_TYPE, LOGIX_ETH_PHY_ADDR, LOGIX_ETH_MDC, LOGIX_ETH_MDIO,
                  LOGIX_ETH_POWER, LOGIX_ETH_CLK_MODE)) {
     Serial.println("[ETH] init failed -> WiFi");
+    ethDiagnose(true);
     startWifiOrAp();
     return;
   }
+  g_ethStarted = true;
   setState(NetState::ETH_WAIT_LINK);
 }
 
@@ -188,6 +309,7 @@ void loop() {
       if (g_ethLink) setState(NetState::ETH_WAIT_IP);
       else if (inState() > ETH_LINK_TIMEOUT_MS) {
         Serial.println("[ETH] no link -> WiFi");
+        ethDiagnose(true);
         startWifiOrAp();
       }
       break;
@@ -311,6 +433,45 @@ String statusJson() {
    .str("ip", ipStr(activeIp())).str("hostname", g_hostname)
    .raw("eth", eth.end()).raw("wifi", wifi.end()).raw("ap", ap.end());
   return o.end();
+}
+
+String ethDiagnostics() { return ethDiagnose(true); }
+
+// Tries to get a link with different PHY settings (blocking, ~15 s), then
+// returns to auto-negotiation. Shows whether the PHY can link in any mode.
+String ethLinkTest() {
+  struct Mode { const char* name; uint32_t bmcr; };
+  const Mode modes[] = {
+    {"autoneg restart", 0x1200},       // AN enable + restart AN
+    {"forced 100M full", 0x2100},      // speed 100, full duplex, no AN
+    {"forced 100M half", 0x2000},
+    {"forced 10M half", 0x0000},
+  };
+  String results = "[";
+  for (const Mode& m : modes) {
+    uint32_t v = m.bmcr;
+    esp_eth_phy_reg_rw_data_t d = {0x00, &v};
+    bool wrote = g_ethStarted && esp_eth_ioctl(ETH.handle(), ETH_CMD_WRITE_PHY_REG, &d) == ESP_OK;
+    uint32_t bmsr = 0, anlpar = 0, start = millis();
+    bool link = false;
+    while (wrote && millis() - start < 3500) {
+      delay(250);
+      readPhy(0x01, bmsr);
+      readPhy(0x01, bmsr);   // link bit is latched-low: read twice for the current state
+      if (bmsr & 0x0004) { link = true; break; }
+    }
+    readPhy(0x05, anlpar);
+    Serial.printf("[ETHTEST] %-18s write=%d link=%d BMSR=%s ANLPAR=%s (%lu ms)\n", m.name, wrote, link,
+                  hex4(bmsr).c_str(), hex4(anlpar).c_str(), (unsigned long)(millis() - start));
+    if (results.length() > 1) results += ',';
+    results += JsonObj().str("mode", m.name).boolean("written", wrote).boolean("link", link)
+                   .str("bmsr", hex4(bmsr)).str("anlpar", hex4(anlpar)).num("ms", millis() - start).end();
+    if (link) break;
+  }
+  uint32_t v = 0x1200;   // back to auto-negotiation
+  esp_eth_phy_reg_rw_data_t d = {0x00, &v};
+  if (g_ethStarted) esp_eth_ioctl(ETH.handle(), ETH_CMD_WRITE_PHY_REG, &d);
+  return JsonObj().raw("results", results + "]").raw("diagnostics", ethDiagnose(false)).end();
 }
 
 String scanJson() {

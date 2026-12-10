@@ -1,8 +1,9 @@
 # Logix Multi IO 2026 – scratch built firmware
 
 Firmware for the **WT32-ETH01** (ESP32 + LAN8720 Ethernet), built with PlatformIO
-(pioarduino platform 55.03.311, Arduino core 3.3.x). The only external library is
-[U8g2](https://github.com/olikraus/u8g2) for the OLED, fetched automatically by PlatformIO.
+(pioarduino platform 55.03.311, Arduino core 3.3.x). External libraries (fetched automatically by
+PlatformIO): [U8g2](https://github.com/olikraus/u8g2) for OLEDs and Adafruit GFX / ST7735 and ST7789
+for SPI TFTs.
 
 ## Build / flash
 
@@ -38,9 +39,10 @@ two bytes of the MAC address, printed on the serial log at boot.
 |---|---|
 | Main | Network / system / I2C overview, I/O placeholder |
 | GPIO Config | I2C SDA/SCL/speed settings, WT32-ETH01 pin reference |
-| Expander Config | Lists detected MCP23017s (with A2..A0 address bits), config placeholder |
+| Expander Config | Tab per MCP23017 (green = detected, red = missing), pin type and name per GPIO, live states, JSON backup / restore |
 | I2C | Bus scan (MCP23017, OLED and other common devices) |
-| Display Config | Detected OLED, enable/disable, SSD1306/SH1106 controller, 180° rotation |
+| Display Config | Display type (I2C OLED or SPI TFT), rotation, colour inversion, SPI pins |
+| MQTT | Broker settings, Home Assistant discovery, connection status, topic list |
 | Connections | Ethernet / WiFi / AP status, WiFi scan + credentials, forget WiFi |
 | Device Info | ESP32 chip, memory, firmware and MAC info, web firmware update, restart, factory reset |
 
@@ -52,13 +54,56 @@ pull-up there stops the board from booting). Devices are identified by address o
 not write to anything on the bus. The scan also reports if SDA or SCL is held low (missing pull-ups or
 a wiring fault).
 
-## OLED status screen
+## MCP23017 expanders
 
-A 128x64 SSD1306 or SH1106 OLED at 0x3C/0x3D is used automatically as a status screen:
+Each MCP23017 (0x20-0x27) found on the I2C bus gets its own tab on the Expander Config page and is
+remembered from then on. The tab label is green while the expander is detected and red when it is
+missing; its settings are kept until you reconnect it or press "Forget". Every GPIO (pins 0-7 =
+GPA0-7, 8-15 = GPB0-7) has a friendly name (up to 32 characters; default `<MAC suffix>0<address>-<port><bit>`,
+e.g. `7B00020-A5`) and a type:
+
+| Type | Direction |
+|---|---|
+| Output, Relay | Output (state kept across I2C rescans) |
+| Binary, Door, Window, Switch | Input with pull-up |
+| iBinary | Input with pull-up, inverted |
+| Inactive | Unused (pulled-up input) |
+
+## Status display
+
+Supported displays (chosen on the Display Config tab):
+
+| Type | Bus | Resolution |
+|---|---|---|
+| SSD1306 0.96" / SH1106 1.3" OLED | I2C (auto-detected at 0x3C/0x3D) | 128x64 |
+| ST7735 1.44" / 1.8" (black or green tab) / 0.96" | SPI | 128x128, 128x160, 80x160 |
+| ST7789 1.14" / 1.3"-1.54" / 1.69" / 1.9" / 2.0"-2.4" | SPI | 135x240, 240x240, 240x280, 170x320, 240x320 |
+
+SPI TFT default pins (from `PINOUT.md`): **CS 5, DC 4, RST 2, MOSI 17, SCLK 33**. They can be
+changed on the Display Config tab. SCLK 33 is also the default I2C SDA pin, so move I2C to other
+pins (GPIO Config tab) before using a TFT.
+
+The display shows a status screen:
 header with Ethernet / WiFi icons and an "AP" badge, the active IP address, a status line
 ("BOOTING...", "Checking Ethernet..", "WiFi connecting...", "AP ACTIVE", "Online"),
 the hostname (or AP SSID in AP mode) and uptime (days, hours, minutes, seconds).
 It also shows "RESTARTING..." and "UPDATING..." messages.
+
+## MQTT
+
+Set the broker on the **MQTT** tab (host, port, optional user name / password). Topics, with
+`<base>` = `logix/<hostname>` unless changed:
+
+| Topic | Payload |
+|---|---|
+| `<base>/status` | `online` / `offline` (retained, last will) |
+| `<base>/<pin id>/state` | `ON` / `OFF` (retained), sent on every change, e.g. `logix/logix-multiio-7b00/x20_a0/state` |
+| `<base>/<pin id>/set` | outputs and relays only: `ON`, `OFF` or `TOGGLE` |
+
+Inputs read `ON` when the pin is high (open contact, internal pull-up), `iBinary` inverts that.
+With Home Assistant discovery on, every active pin appears automatically under one device:
+inputs as binary sensors (door / window device class), outputs and relays as switches. The
+connection is plain MQTT (no TLS).
 
 ## Versioning
 
@@ -77,17 +122,45 @@ To release: bump `FW_VERSION`, add an entry to `CHANGELOG.md`, commit, then
 | `src/main.cpp` | Start-up and main loop |
 | `src/net_manager.*` | Ethernet → WiFi → AP state machine, captive DNS, mDNS |
 | `src/i2c_bus.*` | I2C bus start-up, scanning and device identification |
-| `src/display.*` | OLED status screen |
+| `src/display.*` | Status display (I2C OLED / SPI TFT) |
+| `src/expanders.*` | MCP23017 expanders: remembered tabs, pin types, register setup, input polling |
+| `src/mqtt.*` | MQTT client: pin states, output commands, Home Assistant discovery |
 | `src/device_info.*` | ESP32 chip / memory / firmware information |
 | `src/settings.*` | Saved settings (NVS / Preferences) |
-| `src/web.*` | HTTP server, JSON API, firmware upload |
+| `src/web.*` | HTTP server, REST API v1, firmware upload |
+| `docs/openapi.yaml` | API description (embedded into the firmware by `scripts/embed_openapi.py`) |
 | `src/web_ui.h`, `src/web_setup.h` | Embedded web pages |
 
-## JSON API
+## REST API
 
-`GET /api/summary`, `/api/info`, `/api/net`, `/api/i2c`, `/api/i2c/config`, `/api/display`, `/api/wifi/scan`
-`POST /api/i2c/scan`, `/api/i2c/config` (sda, scl, freq), `/api/display` (enabled, driver, flip), `/api/wifi` (ssid, pass),
-`/api/wifi/forget`, `/api/restart`, `/api/factory-reset`, `/update` (multipart firmware)
+All configuration and I/O is available over a JSON REST API at `http://<device>/api/v1`; the web UI
+uses the same API. The API is described in [`docs/openapi.yaml`](docs/openapi.yaml) (OpenAPI 3.0).
+The device serves the spec at `/api/v1/openapi.yaml` and a browsable viewer at `/api/docs` (the viewer
+loads Swagger UI from the internet).
+
+| Area | Endpoints |
+|---|---|
+| Status / system | `GET /status`, `GET /system`, `POST /system/restart`, `POST /system/factory-reset`, `POST /system/firmware` |
+| Network | `GET /network`, `GET /network/wifi/scan`, `PUT /network/wifi`, `DELETE /network/wifi` |
+| I2C | `GET /i2c`, `POST /i2c/scan`, `GET` / `PUT /i2c/config` |
+| Display | `GET` / `PUT /display` |
+| Expanders | `GET /expanders`, `GET` / `PUT /expanders/config` (backup / restore), `GET` / `PATCH` / `DELETE /expanders/{address}`, `GET` / `PATCH /expanders/{address}/pins/{pin}` |
+| MQTT | `GET` / `PUT /mqtt`, `POST /mqtt/republish` |
+| I/O | `GET /io` (all active pins with name, type and state) |
+
+Examples:
+
+```bash
+# name and type a pin
+curl -X PATCH http://logix-multiio-7b00.local/api/v1/expanders/0x20/pins/0      -H "Content-Type: application/json" -d '{"name": "GarageD", "type": "door"}'
+
+# switch a relay output on
+curl -X PATCH http://logix-multiio-7b00.local/api/v1/expanders/0x20/pins/8      -H "Content-Type: application/json" -d '{"state": true}'
+```
+
+Each expander pin has a stable `id` such as `x20_a5` (expander 0x20, GPA5) that does not change when
+the pin is renamed; it is meant for MQTT topics. Errors return a 4xx/5xx status with `{"error": "..."}`.
+The API has no authentication, so keep the device on a trusted network.
 
 ## License
 

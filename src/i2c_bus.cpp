@@ -2,6 +2,7 @@
 #include "settings.h"
 #include "json_util.h"
 #include "config.h"
+#include "display.h"
 #include <Wire.h>
 #include <vector>
 
@@ -135,9 +136,9 @@ String scanJson(bool rescan) {
             ") - check wiring and pull-up resistors";
 
   JsonObj o;
-  o.num("sda", settings.i2cSda).num("scl", settings.i2cScl).num("freq", settings.i2cFreq)
+  o.num("sda", settings.i2cSda).num("scl", settings.i2cScl).num("frequency", settings.i2cFreq)
    .boolean("sdaHigh", g_sdaHigh).boolean("sclHigh", g_sclHigh)
-   .str("error", error).num("scanMs", g_scanDurationMs)
+   .str("busError", error).num("scanMs", g_scanDurationMs)
    .num("ageMs", millis() - g_lastScanMs).num("count", g_found.size())
    .num("mcp23017", countKind("mcp23017")).num("oled", countKind("oled"))
    .raw("devices", devs);
@@ -146,7 +147,7 @@ String scanJson(bool rescan) {
 
 String configJson() {
   JsonObj o;
-  o.num("sda", settings.i2cSda).num("scl", settings.i2cScl).num("freq", settings.i2cFreq)
+  o.num("sda", settings.i2cSda).num("scl", settings.i2cScl).num("frequency", settings.i2cFreq)
    .raw("pins", pinsArray());
   return o.end();
 }
@@ -154,6 +155,8 @@ String configJson() {
 bool applyConfig(uint8_t sda, uint8_t scl, uint32_t freq, String& err) {
   if (!pinAllowed(sda) || !pinAllowed(scl)) { err = "Pin not allowed for I2C on WT32-ETH01"; return false; }
   if (sda == scl) { err = "SDA and SCL must be different pins"; return false; }
+  for (uint8_t p : {sda, scl})
+    if (Display::usesPin(p)) { err = String("GPIO") + p + " is used by the SPI display"; return false; }
   if (freq != 100000 && freq != 400000 && freq != 50000) { err = "Unsupported bus speed"; return false; }
   settingsSaveI2c(sda, scl, freq);
   startBus();
@@ -165,6 +168,11 @@ int countKind(const char* kind) {
   int n = 0;
   for (auto& f : g_found) if (strcmp(f.kind, kind) == 0) n++;
   return n;
+}
+
+bool present(uint8_t addr) {
+  for (auto& f : g_found) if (f.addr == addr) return true;
+  return false;
 }
 
 uint8_t oledAddr() {

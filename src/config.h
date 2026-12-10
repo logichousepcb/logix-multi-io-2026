@@ -6,7 +6,7 @@
 
 #define FW_NAME     "Logix Multi IO"
 // Semantic version: bump here, add a CHANGELOG.md entry, then tag the commit "vX.Y.Z".
-#define FW_VERSION  "0.2.0"
+#define FW_VERSION  "0.8.0"
 #ifndef FW_GIT_REV                  // injected by scripts/version.py (git describe)
 #define FW_GIT_REV  "unknown"
 #endif
@@ -37,3 +37,11 @@
 #define I2C_DEFAULT_SDA   33
 #define I2C_DEFAULT_SCL   32
 #define I2C_DEFAULT_FREQ  100000
+
+// ---- SPI TFT defaults (see PINOUT.md, changeable from the web UI) ----------
+// Note: SCLK 33 is also the default I2C SDA - move I2C when using a TFT.
+#define TFT_DEFAULT_CS    5
+#define TFT_DEFAULT_DC    4
+#define TFT_DEFAULT_RST   2
+#define TFT_DEFAULT_MOSI  17
+#define TFT_DEFAULT_SCLK  33

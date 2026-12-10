@@ -31,4 +31,6 @@ IPAddress   activeIp();
 const char* activeInterface();
 String      statusJson();
 String      scanJson();      // blocking WiFi scan (~2-4 s)
+String      ethDiagnostics(); // PHY clock / MDIO / register check (also logged to serial)
+String      ethLinkTest();    // tries autoneg restart + forced speeds (~15 s, blocking)
 }
