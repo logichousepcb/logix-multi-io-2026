@@ -261,6 +261,19 @@ void connect() {
   g_lastError = "";
   Serial.println("[MQTT] connected");
   pub(will, "online");
+  // Logix device family discovery (LogixDIY Home Assistant integration).
+  {
+    JsonDocument d;
+    d["id"] = Net::deviceId();
+    d["model"] = LOGIX_MODEL;
+    d["name"] = LOGIX_DEVICE_NAME;
+    d["ip"] = Net::activeIp().toString();
+    d["fw"] = FW_VERSION;
+    d["api"] = LOGIX_API_VERSION;
+    String s;
+    serializeJson(d, s);
+    pub("logix/discovery/" + Net::deviceId(), s);
+  }
   g_client.subscribe((base + "/+/set").c_str(), 1);
   if (g_cfg.discovery) g_client.subscribe((g_cfg.discoveryPrefix + "/status").c_str(), 1);
   g_firstRun = true;

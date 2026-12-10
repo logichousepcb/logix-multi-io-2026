@@ -199,6 +199,12 @@ void startMdns() {
   if (g_mdnsStarted) return;
   if (MDNS.begin(g_hostname.c_str())) {
     MDNS.addService("http", "tcp", 80);
+    // Logix device family: lets the LogixDIY Home Assistant integration discover the board.
+    MDNS.addService("logix", "tcp", 80);
+    MDNS.addServiceTxt("logix", "tcp", "id", Net::deviceId().c_str());
+    MDNS.addServiceTxt("logix", "tcp", "model", LOGIX_MODEL);
+    MDNS.addServiceTxt("logix", "tcp", "api", String(LOGIX_API_VERSION).c_str());
+    MDNS.addServiceTxt("logix", "tcp", "fw", FW_VERSION);
     g_mdnsStarted = true;
     Serial.printf("[MDNS] http://%s.local\n", g_hostname.c_str());
   }
@@ -267,6 +273,18 @@ String macStr(esp_mac_type_t type) {
 }  // namespace
 
 namespace Net {
+
+String deviceId() {
+  uint8_t m[6];
+  esp_read_mac(m, ESP_MAC_WIFI_STA);
+  char b[13];
+  snprintf(b, sizeof(b), "%02x%02x%02x%02x%02x%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+  return b;
+}
+
+String macAddress() { return macStr(ESP_MAC_WIFI_STA); }
+
+int wifiRssi() { return WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0; }
 
 void begin() {
   uint8_t mac[6];

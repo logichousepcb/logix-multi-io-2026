@@ -23,6 +23,9 @@ void        loop();
 NetState    state();
 const char* stateName();
 String      hostname();
+String      deviceId();      // WiFi STA MAC, lowercase hex without separators (Logix device id)
+String      macAddress();    // WiFi STA MAC "AA:BB:CC:DD:EE:FF"
+int         wifiRssi();      // dBm, 0 when not on WiFi
 String      apSsid();
 bool        apActive();
 bool        ethLink();

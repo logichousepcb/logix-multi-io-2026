@@ -105,6 +105,15 @@ With Home Assistant discovery on, every active pin appears automatically under o
 inputs as binary sensors (door / window device class), outputs and relays as switches. The
 connection is plain MQTT (no TLS).
 
+## Home Assistant (LogixDIY integration)
+
+The board is the **Logix MultiIO** (model `logixmultiio`) in the
+[LogixDIY](https://github.com/logichousepcb/LogixDIY) Home Assistant integration. It is found
+automatically (mDNS `_logix._tcp`, or the retained MQTT message `logix/discovery/<id>`) or added by
+IP / host name; identity is served at `GET /api/info`. Input pins become binary sensors, Output and
+Relay pins switches. When using the integration, turn **MQTT discovery** off on the MQTT tab, or
+every pin appears twice in Home Assistant.
+
 ## Versioning
 
 The firmware uses [semantic versioning](https://semver.org). The version is `FW_VERSION` in

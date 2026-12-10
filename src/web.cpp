@@ -101,7 +101,29 @@ void handleStatus() {
    .num("i2cCount", I2CBus::countKind("mcp23017") + I2CBus::countKind("oled") + I2CBus::countKind("other"))
    .num("mcp23017", I2CBus::countKind("mcp23017")).num("oled", I2CBus::countKind("oled"))
    .boolean("display", Display::present());
+  int rssi = Net::wifiRssi();
+  o.raw("rssi", rssi ? String(rssi) : String("null"));
   sendJson(o.end());
+}
+
+// Logix device family identity (LogixDIY Home Assistant integration). Never needs a password.
+void handleLogixInfo() {
+  JsonDocument d;
+  d["manufacturer"] = "Logix";
+  d["model"] = LOGIX_MODEL;
+  d["name"] = LOGIX_DEVICE_NAME;
+  d["id"] = Net::deviceId();
+  d["mac"] = Net::macAddress();
+  d["hostname"] = Net::hostname();
+  d["ip"] = Net::activeIp().toString();
+  d["fw"] = FW_VERSION;
+  d["api"] = LOGIX_API_VERSION;
+  d["authRequired"] = false;
+  JsonObject cap = d["capabilities"].to<JsonObject>();
+  cap["expanders"] = true;
+  cap["stateApi"] = "/api/v1/expanders";
+  Expanders::pinTypesJson(cap["pinTypes"].to<JsonArray>());
+  sendDoc(d);
 }
 
 void handleFactoryReset() {
@@ -417,6 +439,7 @@ void begin() {
     server.sendHeader("Access-Control-Allow-Origin", "*");
     server.send_P(200, "application/yaml", OPENAPI_YAML);
   });
+  server.on("/api/info", HTTP_GET, handleLogixInfo);
   server.on("/api/v1/status", HTTP_GET, handleStatus);
   server.on("/api/v1/system", HTTP_GET, [] { sendJson(DeviceInfo::json()); });
   server.on("/api/v1/system/restart", HTTP_POST, [] { sendMsg("Restarting..."); scheduleRestart(); });

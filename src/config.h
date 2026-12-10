@@ -5,8 +5,14 @@
 #include <ETH.h>
 
 #define FW_NAME     "Logix Multi IO"
+
+// Logix device family (LogixDIY Home Assistant integration): GET /api/info, mDNS
+// _logix._tcp and the retained MQTT message logix/discovery/<id>.
+#define LOGIX_MODEL        "logixmultiio"
+#define LOGIX_DEVICE_NAME  "Logix MultiIO"
+#define LOGIX_API_VERSION  1
 // Semantic version: bump here, add a CHANGELOG.md entry, then tag the commit "vX.Y.Z".
-#define FW_VERSION  "0.8.0"
+#define FW_VERSION  "0.9.0"
 #ifndef FW_GIT_REV                  // injected by scripts/version.py (git describe)
 #define FW_GIT_REV  "unknown"
 #endif

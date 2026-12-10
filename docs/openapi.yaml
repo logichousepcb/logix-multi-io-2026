@@ -48,6 +48,45 @@ tags:
     description: Flat view of all active I/O points (for integrations such as MQTT).
 
 paths:
+  /info:
+    servers:
+      - url: /api
+        description: Logix device family endpoint (outside /api/v1)
+    get:
+      tags: [Status]
+      summary: Logix device identity (GET /api/info)
+      description: |
+        Identity in the format shared by all Logix devices, used by the LogixDIY Home Assistant
+        integration. The device also advertises `_logix._tcp` over mDNS (TXT `id`, `model`,
+        `api`, `fw`) and, with MQTT on, publishes the retained message `logix/discovery/<id>`.
+      operationId: getLogixInfo
+      responses:
+        "200":
+          description: Device identity and capabilities.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  manufacturer: { type: string, example: Logix }
+                  model: { type: string, example: logixmultiio }
+                  name: { type: string, example: Logix MultiIO }
+                  id: { type: string, example: b0a732047b00, description: "WiFi MAC, lowercase hex." }
+                  mac: { type: string, example: "B0:A7:32:04:7B:00" }
+                  hostname: { type: string, example: logix-multiio-7b00 }
+                  ip: { type: string, example: 192.168.1.147 }
+                  fw: { type: string, example: 0.9.0 }
+                  api: { type: integer, example: 1 }
+                  authRequired: { type: boolean }
+                  capabilities:
+                    type: object
+                    properties:
+                      expanders: { type: boolean }
+                      stateApi: { type: string, example: /api/v1/expanders }
+                      pinTypes:
+                        type: array
+                        items: { $ref: "#/components/schemas/PinTypeInfo" }
+
   /status:
     get:
       tags: [Status]
@@ -762,6 +801,7 @@ components:
         mcp23017: { type: integer }
         oled: { type: integer }
         display: { type: boolean, description: A status display is running. }
+        rssi: { type: integer, nullable: true, example: -61, description: "WiFi signal in dBm; null when not on WiFi." }
 
     NetState:
       type: string

@@ -4,6 +4,14 @@ All notable changes to this firmware are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [semantic versioning](https://semver.org).
 
+## [0.9.0] - 2026-12-10
+
+### Added
+- Logix device family support for the LogixDIY Home Assistant integration (model
+  `logixmultiio`, "Logix MultiIO"): `GET /api/info`, the `_logix._tcp` mDNS service and, with
+  MQTT on, the retained discovery message `logix/discovery/<id>`.
+- `rssi` in `GET /api/v1/status` (WiFi signal in dBm, null on Ethernet).
+
 ## [0.8.0] - 2026-12-10
 
 ### Added
